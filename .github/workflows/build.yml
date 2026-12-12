@@ -1,4 +1,4 @@
-name: Build QuranApp (APK + AAB)
+name: Build QuranApp (APK only)
 
 on:
   workflow_dispatch:
@@ -154,33 +154,79 @@ jobs:
             exit 1
           fi
 
-      - name: Build signed APK and AAB
+      # مفتاح احتياطي ثابت (يُحفظ في الكاش) كي لا يتغير التوقيع بين البنائات
+      - name: Restore fallback keystore cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/fallback.keystore
+          key: quranapp-fallback-keystore-v1
+
+      - name: Build release APK
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -euo pipefail
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          # إعادة المحاولة حتى 4 مرات (ما نُزّل يبقى في الكاش فتنجح المحاولات التالية غالباً)
           ok=0
           for i in 1 2 3 4; do
-            if gradle --no-daemon --stacktrace --console=plain :app:assembleRelease :app:bundleRelease; then ok=1; break; fi
+            if gradle --no-daemon --stacktrace --console=plain :app:assembleRelease; then ok=1; break; fi
             echo "::warning::Gradle attempt $i failed (likely network/429); retrying in $((i*30))s"
             sleep $((i*30))
           done
           [ "$ok" = 1 ] || exit 1
-          APK=app/build/outputs/apk/release/app-release.apk
-          AAB=app/build/outputs/bundle/release/app-release.aab
-          test -s "$APK"; test -s "$AAB"
+          ls -lh app/build/outputs/apk/release/
+
+      # يضمن أن الـ APK النهائي موقّع + مضبوط (zipalign) وقابل للتثبيت حتى لو خرج unsigned من Gradle
+      - name: Finalize APK (align + sign + verify)
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          OUT=app/build/outputs/apk/release
           if [ "$WITH_AUDIO" = "true" ]; then NAME=QuranApp-Full-Audio; else NAME=QuranApp-Lite; fi
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          cp "$APK" "$GITHUB_WORKSPACE/dist/$NAME.apk"
-          cp "$AAB" "$GITHUB_WORKSPACE/dist/$NAME.aab"
+          FINAL="$GITHUB_WORKSPACE/dist/$NAME.apk"
+
+          if [ -f "$OUT/app-release.apk" ]; then SRC="$OUT/app-release.apk"
+          elif [ -f "$OUT/app-release-unsigned.apk" ]; then SRC="$OUT/app-release-unsigned.apk"
+          else SRC="$(find "$OUT" -maxdepth 1 -name '*.apk' | head -1)"; fi
+          test -s "$SRC" || { echo "::error::No APK produced"; exit 1; }
+          echo "Source APK: $SRC"
+
+          if "$BT/apksigner" verify "$SRC" >/dev/null 2>&1; then
+            echo "APK already signed by Gradle."
+            cp "$SRC" "$FINAL"
+          else
+            echo "::warning::APK is unsigned -> aligning and signing now."
+            if [ -n "${RELEASE_KEYSTORE_PATH:-}" ]; then
+              KS="$RELEASE_KEYSTORE_PATH"; KA="$KEY_ALIAS"; KSP="$KEYSTORE_PASSWORD"; KP="$KEY_PASSWORD"
+            elif [ -f app/debug.keystore ]; then
+              KS="app/debug.keystore"; KA="androiddebugkey"; KSP="android"; KP="android"
+            else
+              mkdir -p ~/.android
+              KS="$HOME/.android/fallback.keystore"; KA="quranapp"; KSP="android"; KP="android"
+              if [ ! -f "$KS" ]; then
+                keytool -genkeypair -keystore "$KS" -alias "$KA" -storepass "$KSP" -keypass "$KP" \
+                  -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=QuranApp,O=QuranApp,C=US"
+              fi
+            fi
+            "$BT/zipalign" -p -f 4 "$SRC" /tmp/aligned.apk
+            "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$KA" \
+              --ks-pass "pass:$KSP" --key-pass "pass:$KP" \
+              --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+              --out "$FINAL" /tmp/aligned.apk
+          fi
+
           echo "NAME=$NAME" >> "$GITHUB_ENV"
           ls -lh "$GITHUB_WORKSPACE/dist"
 
-      - name: Verify signatures
+      - name: Verify APK
         run: |
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "dist/$NAME.apk"
-          jarsigner -verify "dist/$NAME.aab" | head -3
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          "$BT/apksigner" verify --verbose --print-certs "dist/$NAME.apk"
+          "$BT/zipalign" -c -P 16 4 "dist/$NAME.apk" || "$BT/zipalign" -c 4 "dist/$NAME.apk"
+          "$BT/aapt2" dump badging "dist/$NAME.apk" | grep -E "^package:|sdkVersion|targetSdkVersion|native-code" || true
+          unzip -tq "dist/$NAME.apk"
 
       - name: Verify audio inside APK
         if: env.WITH_AUDIO == 'true'
@@ -189,22 +235,12 @@ jobs:
           echo "opus in APK: $N"
           [ "$N" -ge 6174 ] || { echo "::error::Audio not packaged ($N)"; exit 1; }
 
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: QuranApp-android
-          path: |
-            dist/*.apk
-            dist/*.aab
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Publish to Releases
+      # ملاحظة: GitHub Artifacts تُحمَّل دائماً كـ ZIP، لذلك تم حذفها.
+      # التحميل المباشر بصيغة APK يكون من صفحة Releases.
+      - name: Publish APK to Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
           name: QuranApp build ${{ github.run_number }}
-          files: |
-            dist/*.apk
-            dist/*.aab
+          files: dist/*.apk
+          fail_on_unmatched_files: true
